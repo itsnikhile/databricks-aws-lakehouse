@@ -1,140 +1,145 @@
 # terraform/modules/unity-catalog/main.tf
-# Unity Catalog metastore, catalogs, schemas, and access grants
+# Unity Catalog: metastore (account level), storage credential, external
+# locations, and the bronze / silver / gold catalogs and schemas the pipeline
+# writes to (see src/lakehouse/tables.py), with group grants.
 
+terraform {
+  required_providers {
+    databricks = {
+      source                = "databricks/databricks"
+      version               = "~> 1.40"
+      configuration_aliases = [databricks.account, databricks.workspace]
+    }
+  }
+}
+
+# ─── METASTORE (account level) ─────────────────────────────────────────────
+# One metastore per region per Databricks account: environments that share an
+# account and region should share it (set create_metastore = false and pass
+# metastore_id).
 resource "databricks_metastore" "main" {
+  count    = var.create_metastore ? 1 : 0
+  provider = databricks.account
+
   name          = "${var.prefix}-metastore"
   storage_root  = "s3://${var.unity_catalog_bucket}/metastore"
   region        = var.region
   force_destroy = var.environment != "prod"
 }
 
+locals {
+  metastore_id = var.create_metastore ? databricks_metastore.main[0].id : var.metastore_id
+}
+
 resource "databricks_metastore_assignment" "main" {
-  metastore_id = databricks_metastore.main.id
+  provider     = databricks.account
+  metastore_id = local.metastore_id
   workspace_id = var.workspace_id
 }
 
-# ─── EXTERNAL LOCATIONS (S3 zone access) ───────────────────────────────────
+# ─── STORAGE CREDENTIAL & EXTERNAL LOCATIONS ───────────────────────────────
 resource "databricks_storage_credential" "s3" {
-  name = "${var.prefix}-s3-credential"
+  provider = databricks.workspace
+  name     = "${var.prefix}-s3-credential"
 
   aws_iam_role {
     role_arn = var.unity_catalog_role_arn
   }
+
+  depends_on = [databricks_metastore_assignment.main]
 }
 
-resource "databricks_external_location" "bronze" {
-  name            = "bronze-zone"
-  url             = "s3://${var.bronze_bucket}/"
+locals {
+  zone_buckets = {
+    bronze = var.bronze_bucket
+    silver = var.silver_bucket
+    gold   = var.gold_bucket
+  }
+}
+
+resource "databricks_external_location" "zone" {
+  for_each = local.zone_buckets
+  provider = databricks.workspace
+
+  name            = "${var.prefix}-${each.key}"
+  url             = "s3://${each.value}/"
   credential_name = databricks_storage_credential.s3.name
+  comment         = "${each.key} zone"
 }
 
-resource "databricks_external_location" "silver" {
-  name            = "silver-zone"
-  url             = "s3://${var.silver_bucket}/"
-  credential_name = databricks_storage_credential.s3.name
+# Auto Loader reads raw files from the bronze landing area.
+resource "databricks_grants" "landing" {
+  provider          = databricks.workspace
+  external_location = databricks_external_location.zone["bronze"].name
+
+  grant {
+    principal  = "data-engineers"
+    privileges = ["READ_FILES", "WRITE_FILES"]
+  }
 }
 
-resource "databricks_external_location" "gold" {
-  name            = "gold-zone"
-  url             = "s3://${var.gold_bucket}/"
-  credential_name = databricks_storage_credential.s3.name
+# ─── CATALOGS & SCHEMAS ────────────────────────────────────────────────────
+locals {
+  # catalog -> schemas; must match src/lakehouse/tables.py and the model name
+  catalogs = {
+    bronze = { name = "bronze_catalog", schemas = ["raw"], comment = "Raw ingested data — immutable, append-only" }
+    silver = { name = "silver_catalog", schemas = ["conformed"], comment = "Cleaned, conformed data (SCD2 orders, masked PII)" }
+    gold   = { name = "gold_catalog", schemas = ["analytics", "ml"], comment = "Business aggregates, ML features and models" }
+  }
+  schemas = merge([
+    for zone, c in local.catalogs : {
+      for s in c.schemas : "${zone}.${s}" => { zone = zone, catalog = c.name, schema = s }
+    }
+  ]...)
 }
 
-# ─── CATALOGS ──────────────────────────────────────────────────────────────
-resource "databricks_catalog" "bronze" {
-  name    = "bronze_catalog"
-  comment = "Raw ingested data — immutable, append-only"
-  storage_root = "s3://${var.bronze_bucket}/unity-catalog"
+resource "databricks_catalog" "zone" {
+  for_each = local.catalogs
+  provider = databricks.workspace
+
+  name         = each.value.name
+  comment      = each.value.comment
+  storage_root = "s3://${local.zone_buckets[each.key]}/managed"
+
+  depends_on = [databricks_external_location.zone]
 }
 
-resource "databricks_catalog" "silver" {
-  name    = "silver_catalog"
-  comment = "Cleaned and conformed data with schema enforcement"
-  storage_root = "s3://${var.silver_bucket}/unity-catalog"
-}
+resource "databricks_schema" "zone" {
+  for_each = local.schemas
+  provider = databricks.workspace
 
-resource "databricks_catalog" "gold" {
-  name    = "gold_catalog"
-  comment = "Business-level aggregations and ML-ready datasets"
-  storage_root = "s3://${var.gold_bucket}/unity-catalog"
-}
-
-# ─── SCHEMAS ───────────────────────────────────────────────────────────────
-resource "databricks_schema" "bronze_events" {
-  catalog_name = databricks_catalog.bronze.name
-  name         = "events"
-  comment      = "Raw event streams from Kinesis and Kafka"
-}
-
-resource "databricks_schema" "bronze_operational" {
-  catalog_name = databricks_catalog.bronze.name
-  name         = "operational"
-  comment      = "Raw CDC data from RDS/Aurora"
-}
-
-resource "databricks_schema" "silver_events" {
-  catalog_name = databricks_catalog.silver.name
-  name         = "events"
-  comment      = "Cleaned and deduped events"
-}
-
-resource "databricks_schema" "silver_operational" {
-  catalog_name = databricks_catalog.silver.name
-  name         = "operational"
-  comment      = "Cleaned operational data with SCD Type 2"
-}
-
-resource "databricks_schema" "gold_finance" {
-  catalog_name = databricks_catalog.gold.name
-  name         = "finance"
-  comment      = "Financial KPIs and aggregations"
-}
-
-resource "databricks_schema" "gold_features" {
-  catalog_name = databricks_catalog.gold.name
-  name         = "features"
-  comment      = "ML feature tables managed by Databricks Feature Store"
+  catalog_name = databricks_catalog.zone[each.value.zone].name
+  name         = each.value.schema
 }
 
 # ─── GRANTS ────────────────────────────────────────────────────────────────
-resource "databricks_grants" "bronze_catalog" {
-  catalog = databricks_catalog.bronze.name
-
-  grant {
-    principal  = "data-engineers"
-    privileges = ["USE_CATALOG", "USE_SCHEMA", "SELECT", "MODIFY", "CREATE_TABLE"]
+locals {
+  read  = ["USE_CATALOG", "USE_SCHEMA", "SELECT"]
+  write = ["USE_CATALOG", "USE_SCHEMA", "SELECT", "MODIFY", "CREATE_TABLE", "CREATE_MATERIALIZED_VIEW"]
+  catalog_grants = {
+    bronze = { "data-engineers" = local.write }
+    silver = { "data-engineers" = local.write, "data-analysts" = local.read }
+    gold = {
+      "data-engineers" = local.write
+      "data-analysts"  = local.read
+      "ml-engineers"   = concat(local.read, ["CREATE_MODEL", "EXECUTE"])
+    }
   }
 }
 
-resource "databricks_grants" "silver_catalog" {
-  catalog = databricks_catalog.silver.name
+resource "databricks_grants" "catalog" {
+  for_each = local.catalog_grants
+  provider = databricks.workspace
 
-  grant {
-    principal  = "data-engineers"
-    privileges = ["USE_CATALOG", "USE_SCHEMA", "SELECT", "MODIFY", "CREATE_TABLE"]
+  catalog = databricks_catalog.zone[each.key].name
+
+  dynamic "grant" {
+    for_each = each.value
+    content {
+      principal  = grant.key
+      privileges = grant.value
+    }
   }
 
-  grant {
-    principal  = "data-analysts"
-    privileges = ["USE_CATALOG", "USE_SCHEMA", "SELECT"]
-  }
-}
-
-resource "databricks_grants" "gold_catalog" {
-  catalog = databricks_catalog.gold.name
-
-  grant {
-    principal  = "data-engineers"
-    privileges = ["USE_CATALOG", "USE_SCHEMA", "SELECT", "MODIFY", "CREATE_TABLE"]
-  }
-
-  grant {
-    principal  = "data-analysts"
-    privileges = ["USE_CATALOG", "USE_SCHEMA", "SELECT"]
-  }
-
-  grant {
-    principal  = "ml-engineers"
-    privileges = ["USE_CATALOG", "USE_SCHEMA", "SELECT"]
-  }
+  depends_on = [databricks_schema.zone]
 }

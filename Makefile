@@ -1,68 +1,42 @@
-# Makefile — Developer convenience commands
+# Makefile — developer commands
+.PHONY: help install lint format test tf-fmt tf-validate bundle-validate bundle-deploy clean
 
-.PHONY: help install lint test terraform-dev deploy-dev clean
+AWS_ACCOUNT_ID ?=
 
 help:
-	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@echo "  Databricks + AWS Data Lakehouse — Developer Commands"
-	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-	@echo "  make install       — Install Python dev dependencies"
-	@echo "  make lint          — Run ruff + black format check"
-	@echo "  make test          — Run unit tests with coverage"
-	@echo "  make tf-init       — Initialize Terraform (dev env)"
-	@echo "  make tf-plan       — Run Terraform plan (dev env)"
-	@echo "  make tf-apply      — Apply Terraform (dev env)"
-	@echo "  make bundle-deploy — Deploy Databricks Asset Bundle (dev)"
-	@echo "  make bundle-run    — Run the Bronze ingestion job (dev)"
-	@echo "  make clean         — Remove build artifacts"
-	@echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+	@echo "make install          Install Python dev dependencies"
+	@echo "make lint             ruff + black --check + terraform fmt -check"
+	@echo "make format           Auto-format Python and Terraform"
+	@echo "make test             Unit tests (local PySpark, needs Java 17) with coverage gate"
+	@echo "make tf-validate      terraform init -backend=false && validate (dev)"
+	@echo "make bundle-validate  databricks bundle validate (needs AWS_ACCOUNT_ID=...)"
+	@echo "make bundle-deploy    databricks bundle deploy -t dev"
 
 install:
 	pip install -r requirements-dev.txt
-	npm install -g @databricks/cli || true
 
 lint:
-	ruff check src/ databricks/ mlflow/ tests/
-	black --check src/ databricks/ mlflow/ tests/
+	ruff check src databricks mlflow tests
+	black --check src databricks mlflow tests
 	terraform fmt -check -recursive terraform/
 
 format:
-	ruff check --fix src/ databricks/ mlflow/ tests/
-	black src/ databricks/ mlflow/ tests/
+	ruff check --fix src databricks mlflow tests
+	black src databricks mlflow tests
 	terraform fmt -recursive terraform/
 
 test:
-	pytest tests/unit/ \
-		--cov=src \
-		--cov-report=term-missing \
-		--cov-fail-under=70 \
-		-v
+	pytest --cov --cov-report=term-missing --cov-fail-under=90
 
-tf-init:
-	cd terraform/environments/dev && terraform init
-
-tf-plan:
-	cd terraform/environments/dev && terraform plan
-
-tf-apply:
-	cd terraform/environments/dev && terraform apply
-
-tf-destroy:
-	@echo "⚠️  This will DESTROY the dev environment. Are you sure? (Ctrl+C to cancel)"
-	@sleep 5
-	cd terraform/environments/dev && terraform destroy
+tf-validate:
+	cd terraform/environments/dev && terraform init -backend=false && terraform validate
 
 bundle-validate:
-	databricks bundle validate --target dev
+	databricks bundle validate -t dev --var aws_account_id=$(AWS_ACCOUNT_ID)
 
 bundle-deploy:
-	databricks bundle deploy --target dev
-
-bundle-run:
-	databricks bundle run ingest_bronze_job --target dev
+	databricks bundle deploy -t dev --var aws_account_id=$(AWS_ACCOUNT_ID)
 
 clean:
 	find . -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true
-	find . -type f -name "*.pyc" -delete
-	rm -rf dist/ build/ .eggs/ *.egg-info/
-	rm -rf .pytest_cache/ htmlcov/ coverage.xml .coverage
+	rm -rf .pytest_cache .ruff_cache .coverage htmlcov coverage.xml dist build *.egg-info
