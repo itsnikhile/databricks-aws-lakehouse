@@ -75,7 +75,7 @@ resource "databricks_instance_pool" "main" {
   max_capacity       = 20
 
   aws_attributes {
-    availability           = "SPOT_WITH_FALLBACK"
+    availability           = "SPOT" # pools accept SPOT or ON_DEMAND only
     zone_id                = "auto"
     spot_bid_price_percent = 100
   }
