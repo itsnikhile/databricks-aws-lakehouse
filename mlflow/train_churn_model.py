@@ -1,186 +1,120 @@
 # mlflow/train_churn_model.py
 """
-Customer Churn Prediction Model — training script with MLflow tracking.
-Reads features from Gold layer, trains a gradient boosted tree classifier,
-logs to MLflow, and registers to Model Registry.
+Customer churn model — trains a gradient-boosted classifier on the gold feature
+table, logs to MLflow, and registers it in the Unity Catalog model registry.
+
+Run as a Databricks job (see databricks.yml). Parameters (all optional):
+  --features-table  gold_catalog.analytics.gold_ml_customer_features
+  --model-name      gold_catalog.ml.customer_churn_classifier
+  --min-auc         0.75   (only then does the new version get the "challenger" alias)
 """
 
-import mlflow
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import tempfile
+
 import mlflow.sklearn
 import pandas as pd
-import numpy as np
-from pyspark.sql import SparkSession
-from pyspark.sql import functions as F
-from sklearn.ensemble import GradientBoostingClassifier
-from sklearn.model_selection import train_test_split, cross_val_score
-from sklearn.metrics import (
-    roc_auc_score, f1_score, precision_score,
-    recall_score, classification_report
-)
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler, LabelEncoder
-from sklearn.impute import SimpleImputer
+from mlflow.models.signature import infer_signature
+from sklearn.metrics import f1_score, precision_score, recall_score, roc_auc_score
+from sklearn.model_selection import cross_val_score, train_test_split
 
-# ─── CONFIG ─────────────────────────────────────────────────────────────────
-CATALOG         = "gold_catalog"
-SCHEMA          = "features"
-FEATURES_TABLE  = f"{CATALOG}.{SCHEMA}.gold_ml_customer_features"
-EXPERIMENT_NAME = "/Shared/churn_prediction"
-MODEL_NAME      = "customer_churn_classifier"
-TARGET_COL      = "is_churned"
+import mlflow
 
-FEATURE_COLS = [
-    "total_orders", "total_revenue", "avg_order_value",
-    "completed_orders", "total_events", "total_sessions",
-    "purchase_events", "days_since_last_order", "customer_age",
-    "account_age_days", "purchase_conversion_rate",
-]
-CATEGORICAL_COLS = ["customer_country", "customer_segment"]
+# Make src/lakehouse importable when run from the bundle's synced files.
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-spark = SparkSession.builder.getOrCreate()
-mlflow.set_experiment(EXPERIMENT_NAME)
+from lakehouse.churn import TARGET_COL, build_feature_matrix, build_pipeline  # noqa: E402
+
+PARAMS = {"n_estimators": 200, "max_depth": 5, "learning_rate": 0.05}
 
 
-def load_features() -> pd.DataFrame:
-    """Load feature table from Gold zone."""
-    print(f"Loading features from {FEATURES_TABLE}")
-    df = spark.table(FEATURES_TABLE).dropna(subset=[TARGET_COL])
-    print(f"  Loaded {df.count():,} rows")
+def parse_args(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--features-table", default="gold_catalog.analytics.gold_ml_customer_features")
+    p.add_argument("--model-name", default="gold_catalog.ml.customer_churn_classifier")
+    p.add_argument("--experiment", default="/Shared/churn_prediction")
+    p.add_argument("--min-auc", type=float, default=0.75)
+    return p.parse_args(argv)
+
+
+def load_features(table: str) -> pd.DataFrame:
+    from pyspark.sql import SparkSession
+
+    spark = SparkSession.builder.getOrCreate()
+    df = spark.table(table).dropna(subset=[TARGET_COL])
+    print(f"Loaded {df.count():,} rows from {table}")
     return df.toPandas()
 
 
-def preprocess(df: pd.DataFrame):
-    """Encode categoricals, impute, and split."""
-    # Label encode categoricals
-    for col in CATEGORICAL_COLS:
-        le = LabelEncoder()
-        df[col + "_enc"] = le.fit_transform(df[col].fillna("Unknown"))
+def evaluate(pipeline, X_test, y_test) -> dict:
+    y_pred = pipeline.predict(X_test)
+    y_prob = pipeline.predict_proba(X_test)[:, 1]
+    return {
+        "roc_auc": roc_auc_score(y_test, y_prob),
+        "f1": f1_score(y_test, y_pred, zero_division=0),
+        "precision": precision_score(y_test, y_pred, zero_division=0),
+        "recall": recall_score(y_test, y_pred, zero_division=0),
+    }
 
-    enc_cat_cols = [c + "_enc" for c in CATEGORICAL_COLS]
-    all_features = FEATURE_COLS + enc_cat_cols
 
-    X = df[all_features].copy()
-    y = df[TARGET_COL].astype(int)
+def train_and_register(args) -> str:
+    mlflow.set_registry_uri("databricks-uc")  # stages are not supported in UC; use aliases
+    mlflow.set_experiment(args.experiment)
+
+    X, y, feature_names = build_feature_matrix(load_features(args.features_table))
+    if y.nunique() < 2:
+        raise SystemExit(f"Need both classes of {TARGET_COL} to train; got {y.unique().tolist()}")
+    print(f"Class balance: {y.value_counts(normalize=True).round(3).to_dict()}")
 
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.2, random_state=42, stratify=y
     )
 
-    class_balance = y.value_counts(normalize=True).to_dict()
-    print(f"  Class balance: {class_balance}")
+    with mlflow.start_run(run_name="churn_gbt") as run:
+        mlflow.log_params({**PARAMS, "training_rows": len(X_train), "test_rows": len(X_test)})
+        mlflow.log_dict({"features": feature_names}, "features.json")
 
-    return X_train, X_test, y_train, y_test, all_features
-
-
-def build_pipeline(n_estimators=200, max_depth=5, learning_rate=0.05) -> Pipeline:
-    return Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
-        ("scaler", StandardScaler()),
-        ("classifier", GradientBoostingClassifier(
-            n_estimators=n_estimators,
-            max_depth=max_depth,
-            learning_rate=learning_rate,
-            subsample=0.8,
-            min_samples_split=20,
-            random_state=42,
-        ))
-    ])
-
-
-def evaluate(pipeline, X_test, y_test):
-    y_pred = pipeline.predict(X_test)
-    y_prob = pipeline.predict_proba(X_test)[:, 1]
-
-    return {
-        "roc_auc":   roc_auc_score(y_test, y_prob),
-        "f1":        f1_score(y_test, y_pred),
-        "precision": precision_score(y_test, y_pred),
-        "recall":    recall_score(y_test, y_pred),
-    }
-
-
-def log_feature_importance(pipeline, feature_names):
-    clf = pipeline.named_steps["classifier"]
-    importances = clf.feature_importances_
-    fi_df = pd.DataFrame({
-        "feature": feature_names,
-        "importance": importances
-    }).sort_values("importance", ascending=False)
-
-    # Log as artifact
-    fi_path = "/tmp/feature_importance.csv"
-    fi_df.to_csv(fi_path, index=False)
-    mlflow.log_artifact(fi_path, "feature_importance")
-
-    # Log top features as metrics
-    for _, row in fi_df.head(10).iterrows():
-        mlflow.log_metric(f"fi_{row['feature']}", round(row['importance'], 4))
-
-
-def train_and_register():
-    df = load_features()
-    X_train, X_test, y_train, y_test, feature_names = preprocess(df)
-
-    params = {
-        "n_estimators":  200,
-        "max_depth":     5,
-        "learning_rate": 0.05,
-    }
-
-    with mlflow.start_run(run_name="churn_gbt_v1") as run:
-        mlflow.log_params(params)
-        mlflow.log_param("training_rows", len(X_train))
-        mlflow.log_param("test_rows", len(X_test))
-        mlflow.log_param("features", feature_names)
-
-        # Train
-        pipeline = build_pipeline(**params)
+        pipeline = build_pipeline(**PARAMS)
         pipeline.fit(X_train, y_train)
 
-        # Cross-validation score
-        cv_scores = cross_val_score(pipeline, X_train, y_train, cv=5, scoring="roc_auc")
-        mlflow.log_metric("cv_roc_auc_mean", cv_scores.mean())
-        mlflow.log_metric("cv_roc_auc_std", cv_scores.std())
+        cv = cross_val_score(build_pipeline(**PARAMS), X_train, y_train, cv=5, scoring="roc_auc")
+        mlflow.log_metrics({"cv_roc_auc_mean": cv.mean(), "cv_roc_auc_std": cv.std()})
 
-        # Evaluate on held-out test set
         metrics = evaluate(pipeline, X_test, y_test)
         mlflow.log_metrics(metrics)
-
-        print("\n=== Model Evaluation ===")
         for k, v in metrics.items():
             print(f"  {k}: {v:.4f}")
 
-        # Log feature importance
-        log_feature_importance(pipeline, feature_names)
+        importances = pd.DataFrame(
+            {"feature": feature_names, "importance": pipeline[-1].feature_importances_}
+        ).sort_values("importance", ascending=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "feature_importance.csv")
+            importances.to_csv(path, index=False)
+            mlflow.log_artifact(path)
 
-        # Log model with signature
-        from mlflow.models.signature import infer_signature
-        signature = infer_signature(X_train, pipeline.predict(X_train))
-        mlflow.sklearn.log_model(
+        info = mlflow.sklearn.log_model(
             pipeline,
             artifact_path="model",
-            signature=signature,
-            registered_model_name=MODEL_NAME,
+            signature=infer_signature(X_train, pipeline.predict(X_train)),
+            input_example=X_train.head(5),
+            registered_model_name=args.model_name,
         )
+        version = info.registered_model_version
+        print(f"Registered {args.model_name} v{version} (run {run.info.run_id})")
 
-        print(f"\nRun ID: {run.info.run_id}")
-        print(f"Model registered as: {MODEL_NAME}")
-
-        # Transition to Staging if AUC > 0.80
-        if metrics["roc_auc"] > 0.80:
-            client = mlflow.tracking.MlflowClient()
-            mv = client.get_latest_versions(MODEL_NAME, stages=["None"])[0]
-            client.transition_model_version_stage(
-                name=MODEL_NAME,
-                version=mv.version,
-                stage="Staging",
-                archive_existing_versions=False,
-            )
-            print(f"Model v{mv.version} transitioned to Staging")
+        if metrics["roc_auc"] >= args.min_auc:
+            mlflow.MlflowClient().set_registered_model_alias(args.model_name, "challenger", version)
+            print(f"v{version} -> alias 'challenger' (AUC {metrics['roc_auc']:.3f})")
+        else:
+            print(f"AUC {metrics['roc_auc']:.3f} < {args.min_auc}: no alias assigned")
 
     return run.info.run_id
 
 
 if __name__ == "__main__":
-    run_id = train_and_register()
-    print(f"\nTraining complete. MLflow run ID: {run_id}")
+    train_and_register(parse_args())
